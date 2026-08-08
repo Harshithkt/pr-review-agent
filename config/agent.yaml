@@ -1,0 +1,57 @@
+# PR Review Agent configuration.
+#
+# Model notes (accurate as of the current Claude API):
+#   - claude-opus-5 is the current flagship Opus model, used here by default
+#     for review quality. Swap to claude-sonnet-5 for a cheaper/faster
+#     default if you run this on every PR across many repos.
+#   - `temperature` / `top_p` / `top_k` are deliberately NOT set: Claude
+#     Opus 5 (and the whole 4.6+ model family) rejects non-default sampling
+#     parameters with a 400 error. Response depth/cost is tuned via `effort`
+#     instead ("low" | "medium" | "high" | "xhigh" | "max"; default "high").
+#   - Extended thinking is on by default for claude-opus-5 -- no config needed.
+#   - `name` and `effort` below apply to the default direct-Anthropic path.
+#     Set NEBIUS_API_KEY or OPENROUTER_API_KEY in .env to route through one
+#     of those instead (for testing) -- see agent.py:build_llm(). Each has
+#     its own model slug env var (NEBIUS_MODEL / OPENROUTER_MODEL) that
+#     controls the model on that path, not this file's `model.name`, and
+#     `effort` is not forwarded on either path (Anthropic-native extension,
+#     no equivalent on their OpenAI-compatible surfaces).
+
+name: pr-review-agent
+
+model:
+  provider: anthropic
+  name: claude-opus-5
+  effort: high # low | medium | high | xhigh | max
+
+mcp_servers:
+  - name: github
+    transport: streamable_http
+    # Official GitHub MCP server (hosted). Override with GITHUB_MCP_URL env
+    # var to point at a self-hosted / local (npx @modelcontextprotocol/server-github) instance.
+    url: https://api.githubcopilot.com/mcp/
+    auth_env: GITHUB_PERSONAL_ACCESS_TOKEN
+
+review_rules:
+  skip_patterns:
+    - "*.lock"
+    - "*.min.js"
+    - "*.min.css"
+    - "dist/*"
+    - "build/*"
+    - "node_modules/*"
+    - "vendor/*"
+    - "*.generated.*"
+    - "package-lock.json"
+    - "yarn.lock"
+    - "pnpm-lock.yaml"
+  max_files_per_review: 25
+  severity_gate: HIGH # block merge (REQUEST_CHANGES) if any issue at/above this severity is found
+
+sandbox:
+  image: pr-review-agent:latest
+  network: restricted
+  allowed_hosts:
+    - api.anthropic.com
+    - api.githubcopilot.com
+    - api.github.com

@@ -1,0 +1,17 @@
+langchain==0.3.27
+langchain-core==0.3.79
+langchain-anthropic==0.3.21
+# Only needed for the OpenRouter/Nebius testing paths (see OPENROUTER_API_KEY
+# / NEBIUS_API_KEY in .env.example) -- both are OpenAI-wire-compatible
+# gateways, not native Anthropic.
+langchain-openai==0.3.35
+langchain-mcp-adapters==0.1.9
+# langchain-mcp-adapters==0.1.9 declares mcp>=1.9.2 with no upper bound; the
+# MCP Python SDK's 2.0.0 release (Oct 2025) is a breaking change (moved
+# streamablehttp_client, among others) that adapters 0.1.9 does not support.
+# Pin explicitly so pip doesn't silently resolve an incompatible mcp.
+mcp==1.9.4
+anthropic==0.75.0
+pydantic>=2.11,<3
+PyYAML==6.0.2
+python-dotenv==1.1.1

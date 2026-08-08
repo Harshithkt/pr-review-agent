@@ -1,0 +1,47 @@
+name: PR Review Agent
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+# Least-privilege token for the workflow run itself. The agent's actual
+# GitHub write access (posting comments/reviews) comes from the
+# GITHUB_PERSONAL_ACCESS_TOKEN secret passed below, not this permissions block.
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build sandbox image
+        run: docker build -t pr-review-agent -f sandbox/Dockerfile .
+
+      - name: Run review agent
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GITHUB_PERSONAL_ACCESS_TOKEN: ${{ secrets.PR_AGENT_GITHUB_TOKEN }}
+        run: |
+          docker run --rm \
+            -e ANTHROPIC_API_KEY \
+            -e GITHUB_PERSONAL_ACCESS_TOKEN \
+            pr-review-agent \
+            --repo "${{ github.repository }}" \
+            --pr "${{ github.event.pull_request.number }}" \
+            | tee pr-review-summary.json
+
+      - name: Upload review summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-review-summary
+          path: pr-review-summary.json
