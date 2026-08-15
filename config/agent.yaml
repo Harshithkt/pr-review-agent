@@ -1,5 +1,10 @@
 # PR Review Agent configuration.
 #
+# Every key in this file is read by the code. Where a rule constrains the
+# review, it is enforced in the tool layer (tools/github_tools.py) rather than
+# left to the prompt -- the model is told about the rule as well, but a finding
+# that violates it is dropped whether or not the model cooperates.
+#
 # Model notes (accurate as of the current Claude API):
 #   - claude-opus-5 is the current flagship Opus model, used here by default
 #     for review quality. Swap to claude-sonnet-5 for a cheaper/faster
@@ -24,15 +29,23 @@ model:
   name: claude-opus-5
   effort: high # low | medium | high | xhigh | max
 
-mcp_servers:
-  - name: github
-    transport: streamable_http
-    # Official GitHub MCP server (hosted). Override with GITHUB_MCP_URL env
-    # var to point at a self-hosted / local (npx @modelcontextprotocol/server-github) instance.
-    url: https://api.githubcopilot.com/mcp/
-    auth_env: GITHUB_PERSONAL_ACCESS_TOKEN
+# Read by GitHubToolkit.__init__. The agent calls the GitHub API directly --
+# there is no MCP server or other intermediary. URL precedence is:
+#   GITHUB_API_URL env var  >  the `api_url` below  >  https://api.github.com.
+# For GitHub Enterprise Server, set api_url to https://<host>/api/v3 and add
+# that host to sandbox.allowed_hosts below.
+# `auth_env` names the environment variable holding the GitHub token; agent.py
+# checks that same variable at startup rather than assuming a fixed name.
+github:
+  api_url: https://api.github.com
+  auth_env: GITHUB_PERSONAL_ACCESS_TOKEN
 
 review_rules:
+  # Enforced in post_review_comment: a finding on a file matching any of these
+  # is dropped and reported as skipped_filtered_comments in the JSON summary.
+  # Also applied up front, to build the in-scope file list handed to the model.
+  # Remove this key entirely to fall back to diff_parser.DEFAULT_SKIP_PATTERNS;
+  # an empty list means "skip nothing".
   skip_patterns:
     - "*.lock"
     - "*.min.js"
@@ -45,13 +58,26 @@ review_rules:
     - "package-lock.json"
     - "yarn.lock"
     - "pnpm-lock.yaml"
+
+  # Caps the in-scope file list for very large diffs. Files are kept in diff
+  # order after skip_patterns and whitespace-only changes are removed.
   max_files_per_review: 25
-  severity_gate: HIGH # block merge (REQUEST_CHANGES) if any issue at/above this severity is found
+
+  # Enforced in post_pr_review: if any finding posted this run is at or above
+  # this severity, the review is submitted as REQUEST_CHANGES regardless of the
+  # event the model chose. One of HIGH | MEDIUM | LOW.
+  severity_gate: HIGH
 
 sandbox:
-  image: pr-review-agent:latest
-  network: restricted
+  # Checked in GitHubToolkit.__init__: the GitHub API host must appear here, so
+  # a stray GITHUB_API_URL cannot redirect the token to an unapproved host.
+  # This is NOT egress enforcement -- the container can still reach the
+  # network. Restricting that is a deployment-layer concern (egress proxy,
+  # firewall, or container network policy); see sandbox/Dockerfile.
+  # Delete this key to disable the check. Keep it as the full list of hosts the
+  # agent may talk to (api.anthropic.com included, even though only the GitHub
+  # host is checked here) so it stays usable as the source for that
+  # deployment-layer policy.
   allowed_hosts:
     - api.anthropic.com
-    - api.githubcopilot.com
     - api.github.com

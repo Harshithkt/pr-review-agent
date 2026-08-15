@@ -143,17 +143,3 @@ def reviewable_files(
     if max_files is not None:
         kept = kept[:max_files]
     return kept
-
-
-def line_number_for_hunk_offset(hunk: Hunk, offset: int) -> int:
-    """Map a 0-indexed line offset within a hunk's body to its actual line
-    number in the new file version -- useful when the model needs to convert
-    'the 3rd added line in this hunk' into a real line number for
-    post_review_comment."""
-    line_no = hunk.new_start_line
-    for i, line in enumerate(hunk.lines):
-        if i == offset:
-            return line_no
-        if line.startswith("+") or not line.startswith("-"):
-            line_no += 1
-    return line_no
