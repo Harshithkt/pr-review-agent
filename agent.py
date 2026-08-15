@@ -6,8 +6,8 @@ Usage:
     python agent.py --repo owner/name --pr 42
     python agent.py --repo owner/name --pr 42 --config config/agent.yaml
 
-Runs a LangChain tool-calling agent (backed by Claude, via the GitHub MCP
-server) end-to-end against a single pull request, then prints a JSON summary
+Runs a LangChain tool-calling agent (backed by Claude, talking to the GitHub
+API) end-to-end against a single pull request, then prints a JSON summary
 (files reviewed, issues by severity, verdict) to stdout for logging/CI.
 """
 
@@ -17,7 +17,6 @@ import argparse
 import asyncio
 import json
 import os
-import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -38,11 +37,10 @@ NEBIUS_API_BASE = "https://api.tokenfactory.us-central1.nebius.com/v1/"
 DEFAULT_NEBIUS_MODEL = "MiniMaxAI/MiniMax-M3"
 
 from prompts.review_prompt import build_review_prompt
-from tools.diff_parser import reviewable_files
-from tools.github_tools import GitHubMCPToolkit
+from tools.diff_parser import FileDiff, reviewable_files
+from tools.github_tools import GitHubToolkit, github_token_env, parse_severity
 
 DEFAULT_CONFIG_PATH = Path(__file__).parent / "config" / "agent.yaml"
-SEVERITY_RE = re.compile(r"\[(HIGH|MEDIUM|LOW)\]", re.IGNORECASE)
 
 
 def load_config(config_path: Path) -> dict[str, Any]:
@@ -113,45 +111,55 @@ def build_llm(config: dict[str, Any]) -> BaseChatModel:
     )
 
 
-async def fetch_reviewable_file_count(
-    toolkit: GitHubMCPToolkit, repo: str, pr_number: int, config: dict[str, Any]
-) -> int | None:
-    """Best-effort pre-count of significant files, purely for the final JSON
-    summary -- does not gate what the agent itself is allowed to look at."""
+async def collect_reviewable_files(
+    toolkit: GitHubToolkit, repo: str, pr_number: int, config: dict[str, Any]
+) -> list[FileDiff] | None:
+    """The files in this PR worth reviewing, after applying
+    review_rules.skip_patterns and review_rules.max_files_per_review.
+
+    Handed to the agent as an explicit in-scope list and counted in the final
+    JSON summary. Returns None if the diff couldn't be fetched or parsed --
+    the review still runs, just without a pre-scoped list.
+    """
     try:
-        await toolkit._load_raw_tools()  # noqa: SLF001 -- internal, but cheap to reuse
-        diff_tool = toolkit._resolve("get_pr_diff")  # noqa: SLF001
-        owner, name = repo.split("/", 1)
-        diff_text = await diff_tool.ainvoke(
-            {"owner": owner, "repo": name, "pullNumber": pr_number}
+        diff_text = await toolkit.fetch_pr_diff(repo, pr_number)
+    except Exception as e:
+        # Non-fatal: the agent fetches the diff itself via get_pr_diff, and
+        # skip_patterns are enforced in post_review_comment either way. But
+        # report it -- silently returning None here is exactly what used to
+        # hide the fact that this entire code path was broken.
+        print(
+            f"WARNING: could not pre-fetch the diff for {repo}#{pr_number} "
+            f"({type(e).__name__}: {e}); proceeding without a scoped file list.",
+            file=sys.stderr,
         )
-        if not isinstance(diff_text, str):
-            diff_text = json.dumps(diff_text)
-        rules = config.get("review_rules", {})
-        files = reviewable_files(
-            diff_text,
-            skip_patterns=rules.get("skip_patterns"),
-            max_files=rules.get("max_files_per_review"),
-        )
-        return len(files)
-    except Exception:
         return None
+
+    rules = config.get("review_rules") or {}
+    return reviewable_files(
+        diff_text,
+        skip_patterns=rules.get("skip_patterns"),
+        max_files=rules.get("max_files_per_review"),
+    )
 
 
 def summarize_severity_gate(config: dict[str, Any]) -> str:
-    return config.get("review_rules", {}).get("severity_gate", "HIGH").upper()
+    # `or {}` / `or "HIGH"` rather than dict defaults: a YAML key present with
+    # no value parses to None, which a default argument won't catch.
+    rules = config.get("review_rules") or {}
+    return str(rules.get("severity_gate") or "HIGH").upper()
 
 
 def build_json_summary(
-    toolkit: GitHubMCPToolkit,
+    toolkit: GitHubToolkit,
     files_reviewed: int | None,
     repo: str,
     pr_number: int,
+    config: dict[str, Any],
 ) -> dict[str, Any]:
     counts = {"HIGH": 0, "MEDIUM": 0, "LOW": 0, "UNSPECIFIED": 0}
     for comment in toolkit.review_comments:
-        match = SEVERITY_RE.search(comment["body"])
-        severity = match.group(1).upper() if match else "UNSPECIFIED"
+        severity = parse_severity(comment["body"])
         counts[severity] = counts.get(severity, 0) + 1
 
     verdict = None
@@ -166,16 +174,31 @@ def build_json_summary(
         "total_comments": len(toolkit.review_comments),
         "issues_by_severity": counts,
         "verdict": verdict,
+        "severity_gate": summarize_severity_gate(config),
+        # True if the gate fired. The verdict can still read COMMENT despite
+        # this -- GitHub refuses REQUEST_CHANGES on your own PR, so the
+        # self-review downgrade in post_pr_review runs after the escalation.
+        "gate_escalated": toolkit.gate_escalated,
         "comments": toolkit.review_comments,
+        # Findings are only on GitHub once post_pr_review runs -- a null
+        # verdict means the loop ended first and nothing was posted at all.
+        "review_posted": toolkit.final_review is not None,
+        # False if GitHub rejected the line anchors and the findings were
+        # folded into the review body instead of attached inline.
+        "inline_comments_attached": toolkit.inline_comments_attached,
         "review_summary": (toolkit.final_review or {}).get("body"),
         "head_sha": (toolkit.final_review or {}).get("head_sha"),
         "skipped_duplicate_comments": len(toolkit.skipped_duplicate_comments),
+        "skipped_filtered_comments": len(toolkit.skipped_filtered_comments),
     }
 
 
-def build_skipped_summary(repo: str, pr_number: int, head_sha: str) -> dict[str, Any]:
+def build_skipped_summary(
+    repo: str, pr_number: int, head_sha: str, config: dict[str, Any]
+) -> dict[str, Any]:
     """Summary for the idempotency short-circuit: no new commits since the
-    agent's last review of this PR, so nothing was re-reviewed or posted."""
+    agent's last review of this PR, so nothing was re-reviewed or posted.
+    Same key set as build_json_summary so downstream CI can parse either."""
     return {
         "repo": repo,
         "pr_number": pr_number,
@@ -185,24 +208,94 @@ def build_skipped_summary(repo: str, pr_number: int, head_sha: str) -> dict[str,
         "total_comments": 0,
         "issues_by_severity": {"HIGH": 0, "MEDIUM": 0, "LOW": 0, "UNSPECIFIED": 0},
         "verdict": None,
+        "severity_gate": summarize_severity_gate(config),
+        "gate_escalated": False,
         "comments": [],
+        "review_posted": False,
+        "inline_comments_attached": True,
         "review_summary": None,
         "head_sha": head_sha,
         "skipped_duplicate_comments": 0,
+        "skipped_filtered_comments": 0,
     }
 
 
-async def run_review(repo: str, pr_number: int, config_path: Path) -> dict[str, Any]:
-    config = load_config(config_path)
-    toolkit = GitHubMCPToolkit()
+def build_extra_context(
+    config: dict[str, Any],
+    reviewable: list[FileDiff] | None,
+    review_state: dict[str, Any],
+) -> str:
+    """Per-run guidance appended to the human turn.
 
+    Everything stated here is *also* enforced in the tool layer. This exists
+    so the agent doesn't burn iterations producing findings that
+    post_review_comment / post_pr_review would reject anyway.
+    """
+    rules = config.get("review_rules") or {}
+    max_files = rules.get("max_files_per_review")
+    parts: list[str] = []
+
+    if reviewable is not None:
+        if not reviewable:
+            parts.append(
+                "No reviewable files: every changed file is either excluded by "
+                "the configured skip patterns or is a whitespace-only change. "
+                "Post no inline comments, and submit a brief APPROVE review."
+            )
+        else:
+            capped = f" and capped at {max_files}" if max_files else ""
+            listing = "\n".join(f"  - {f.path} ({f.status})" for f in reviewable)
+            parts.append(
+                f"In scope for this review ({len(reviewable)} file(s), already "
+                f"filtered by the configured skip patterns{capped}):\n{listing}\n"
+                "Comments on any other file are rejected by the tooling, so do "
+                "not spend an iteration on them."
+            )
+    elif max_files:
+        parts.append(
+            f"Review at most {max_files} files if the diff is very large; "
+            "prioritize files most likely to contain significant logic changes."
+        )
+
+    gate = summarize_severity_gate(config)
+    if gate in {"HIGH", "MEDIUM", "LOW"}:
+        parts.append(
+            f"Severity gate is {gate}: if any finding you post is at or above "
+            f"{gate}, the review is submitted as REQUEST_CHANGES automatically, "
+            "whatever event you pass to post_pr_review."
+        )
+
+    if review_state["last_reviewed_sha"]:
+        parts.append(
+            f"This PR was already reviewed at commit {review_state['last_reviewed_sha']} "
+            f"and has since moved to {review_state['head_sha']} ("
+            f"{review_state['existing_comment_count']} unresolved comment(s) from your "
+            "prior review still open). Focus on what changed since then; "
+            "post_review_comment silently skips anything you already flagged "
+            "that's still unresolved, so there's no need to track that yourself."
+        )
+
+    return "\n\n".join(parts)
+
+
+async def run_review(repo: str, pr_number: int, config: dict[str, Any]) -> dict[str, Any]:
+    toolkit = GitHubToolkit(config=config)
+    try:
+        return await _review(toolkit, repo, pr_number, config)
+    finally:
+        await toolkit.aclose()
+
+
+async def _review(
+    toolkit: GitHubToolkit, repo: str, pr_number: int, config: dict[str, Any]
+) -> dict[str, Any]:
     # Idempotency: ask GitHub itself whether this exact commit was already
-    # reviewed (see GitHubMCPToolkit.load_review_state -- no local storage).
+    # reviewed (see GitHubToolkit.load_review_state -- no local storage).
     # Must happen before build_tools() since post_review_comment /
     # post_pr_review read the state this populates.
     review_state = await toolkit.load_review_state(repo, pr_number)
     if review_state["up_to_date"]:
-        return build_skipped_summary(repo, pr_number, review_state["head_sha"])
+        return build_skipped_summary(repo, pr_number, review_state["head_sha"], config)
 
     tools = await toolkit.build_tools()
 
@@ -225,35 +318,18 @@ async def run_review(repo: str, pr_number: int, config_path: Path) -> dict[str, 
         handle_parsing_errors=True,
     )
 
-    files_reviewed = await fetch_reviewable_file_count(toolkit, repo, pr_number, config)
-
-    max_files = config.get("review_rules", {}).get("max_files_per_review")
-    context_parts = []
-    if max_files:
-        context_parts.append(
-            f"Review at most {max_files} files if the diff is very large; "
-            "prioritize files most likely to contain significant logic changes."
-        )
-    if review_state["last_reviewed_sha"]:
-        context_parts.append(
-            f"This PR was already reviewed at commit {review_state['last_reviewed_sha']} "
-            f"and has since moved to {review_state['head_sha']} ("
-            f"{review_state['existing_comment_count']} unresolved comment(s) from your "
-            "prior review still open). Focus on what changed since then; "
-            "post_review_comment silently skips anything you already flagged "
-            "that's still unresolved, so there's no need to track that yourself."
-        )
-    extra_context = " ".join(context_parts)
+    reviewable = await collect_reviewable_files(toolkit, repo, pr_number, config)
+    files_reviewed = len(reviewable) if reviewable is not None else None
 
     await executor.ainvoke(
         {
             "repo": repo,
             "pr_number": pr_number,
-            "extra_context": extra_context,
+            "extra_context": build_extra_context(config, reviewable, review_state),
         }
     )
 
-    return build_json_summary(toolkit, files_reviewed, repo, pr_number)
+    return build_json_summary(toolkit, files_reviewed, repo, pr_number, config)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -272,6 +348,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main() -> None:
     load_dotenv()
     args = parse_args()
+    config = load_config(args.config)
 
     if not any(
         os.environ.get(k)
@@ -284,11 +361,15 @@ def main() -> None:
             file=sys.stderr,
         )
         sys.exit(1)
-    if not os.environ.get("GITHUB_PERSONAL_ACCESS_TOKEN"):
-        print("ERROR: GITHUB_PERSONAL_ACCESS_TOKEN is not set.", file=sys.stderr)
+
+    # Which env var holds the GitHub token is itself config
+    # (github.auth_env), so read it rather than assume the name.
+    token_env = github_token_env(config)
+    if not os.environ.get(token_env):
+        print(f"ERROR: {token_env} is not set.", file=sys.stderr)
         sys.exit(1)
 
-    summary = asyncio.run(run_review(args.repo, args.pr, args.config))
+    summary = asyncio.run(run_review(args.repo, args.pr, config))
     print(json.dumps(summary, indent=2))
 
 

@@ -1,26 +1,36 @@
 # PR Review Agent
 
-A LangChain-based agent that reviews GitHub pull requests using Claude and the
-[GitHub MCP server](https://github.com/github/github-mcp-server): it fetches
-the diff, posts inline comments on specific issues, and submits a top-level
-review with a verdict (APPROVE / REQUEST_CHANGES / COMMENT).
+A LangChain-based agent that reviews GitHub pull requests using Claude: it
+fetches the diff, posts inline comments on specific issues, and submits a
+top-level review with a verdict (APPROVE / REQUEST_CHANGES / COMMENT).
+
+It talks to the GitHub API directly over HTTPS — there is no MCP server or
+other intermediary to run, authorise or keep in sync. The only external
+services involved are `api.anthropic.com` and `api.github.com`.
 
 ## How it works
 
 - `agent.py` builds a LangChain `AgentExecutor` (tool-calling agent, Claude
   as the model) and runs it against one PR at a time.
-- `tools/github_tools.py` connects to the GitHub MCP server and exposes six
-  LangChain tools: `get_pr_diff`, `get_pr_metadata`, `get_pr_files`,
-  `post_review_comment`, `post_pr_review`, `check_ci_status`.
+- `tools/github_tools.py` wraps the GitHub API in six LangChain tools:
+  `get_pr_diff`, `get_pr_metadata`, `get_pr_files`, `post_review_comment`,
+  `post_pr_review`, `check_ci_status`.
 - `tools/diff_parser.py` parses the unified diff into per-file hunks and
-  filters out lockfiles/generated/vendored files and whitespace-only diffs
-  (used for the pre-run file count, not to restrict what the model can see).
+  filters out lockfiles/generated/vendored files and whitespace-only diffs.
+  The result is both the `files_reviewed` count and the explicit in-scope
+  file list handed to the model.
 - `prompts/review_prompt.py` holds the system prompt the agent follows.
 - The agent prints a JSON summary to stdout at the end
   (`files_reviewed`, `issues_by_severity`, `verdict`, the full list of
   comments posted) built from the actual tool calls made, not from the
   model's free-text answer -- so it stays accurate even if the model's final
   message is chatty or malformed.
+
+Everything in `config/agent.yaml` that constrains the review is enforced in
+the tool layer, *below* the model, so a finding that breaks a rule is dropped
+whether or not the model cooperates. The prompt is told about the rules too,
+but only so the agent doesn't waste iterations producing work the tools would
+reject. See [Configuration](#configuration).
 
 ## Setup
 
@@ -29,7 +39,9 @@ review with a verdict (APPROVE / REQUEST_CHANGES / COMMENT).
 - **Anthropic API key**: [console.anthropic.com/settings/keys](https://console.anthropic.com/settings/keys)
 - **GitHub token**: a fine-grained PAT scoped to the target repo(s) with
   "Pull requests: Read and write" and "Contents: Read", or a classic PAT with
-  the `repo` and `read:user` scopes.
+  the `repo` and `read:user` scopes. The same token is used for the one
+  GraphQL query (review-thread resolution); both PAT types support it, and if
+  it is rejected the agent degrades rather than fails.
 
 ### 2. Configure environment
 
@@ -112,9 +124,11 @@ docker run --rm --env-file .env pr-review-agent --repo owner/name --pr 42
 The Dockerfile runs as a non-root user and installs only what's in
 `requirements.txt`. Network egress is not restricted by the image itself
 (Docker's default bridge network has no host allowlisting) -- if you need to
-enforce the `api.anthropic.com` / `api.githubcopilot.com` allowlist from
-`config/agent.yaml`, do it at your deployment's network layer (egress proxy,
-firewall rules, container platform network policy).
+enforce the `sandbox.allowed_hosts` list from `config/agent.yaml` as a real
+egress policy, do it at your deployment's network layer (egress proxy,
+firewall rules, container platform network policy). What the agent enforces
+on its own is narrower: it refuses to start if its configured GitHub API host
+isn't on that list.
 
 ## Running automatically on every PR
 
@@ -133,21 +147,18 @@ The workflow uploads the JSON summary as a build artifact on every run.
 
 See `config/agent.yaml` for:
 
-- `model`: provider/model name and `effort` level (thinking depth vs. cost --
-  `low`/`medium`/`high`/`xhigh`/`max`). Defaults to `claude-opus-5`. Swap to
-  `claude-sonnet-5` for a cheaper default if running on every PR across many
-  repos gets expensive; `claude-haiku-4-5` is available for very
-  high-volume, low-stakes repos but is noticeably weaker at deep bug-finding.
-- `mcp_servers`: the GitHub MCP endpoint. Defaults to the hosted
-  `https://api.githubcopilot.com/mcp/`; override with the `GITHUB_MCP_URL`
-  env var to point at a local/self-hosted server instead.
-- `review_rules.skip_patterns`: glob patterns for files the agent should
-  never comment on.
-- `review_rules.max_files_per_review`: soft cap communicated to the model for
-  very large diffs.
-- `review_rules.severity_gate`: informational -- the model is instructed to
-  request changes on any `[HIGH]` finding regardless of this value; kept
-  here so downstream CI logic can key off it too.
+Every key in that file is read by the code, and every rule that constrains the
+review is enforced in `tools/github_tools.py` rather than left to the prompt:
+
+| Key | Effect | Enforced in |
+| --- | --- | --- |
+| `model.name` / `model.effort` | Model and thinking depth vs. cost (`low`…`max`). Defaults to `claude-opus-5`. Swap to `claude-sonnet-5` for a cheaper default across many repos; `claude-haiku-4-5` is available for high-volume, low-stakes repos but is noticeably weaker at deep bug-finding. | `agent.py:build_llm` |
+| `github.api_url` | GitHub API base URL. Defaults to `https://api.github.com`; override with the `GITHUB_API_URL` env var, or set it here for GitHub Enterprise Server (`https://<host>/api/v3`). | `GitHubToolkit.__init__` |
+| `github.auth_env` | Which environment variable holds the GitHub token. Checked at startup by name, so renaming it here is enough. | `GitHubToolkit.__init__` |
+| `sandbox.allowed_hosts` | The GitHub API host must appear here, or the run fails before any request is made. Stops a stray `GITHUB_API_URL` sending the token somewhere unapproved. Not egress enforcement — see [Running in the sandbox](#running-in-the-sandbox-docker). | `GitHubToolkit.__init__` |
+| `review_rules.skip_patterns` | Glob patterns the agent must not comment on. Applied up front to build the in-scope file list, *and* re-checked on every comment — a finding on a matching file is dropped and counted in `skipped_filtered_comments`. Remove the key to fall back to `diff_parser.DEFAULT_SKIP_PATTERNS`; an empty list means "skip nothing". | `post_review_comment` |
+| `review_rules.max_files_per_review` | Caps the in-scope file list for very large diffs, after skip patterns and whitespace-only changes are removed. | `agent.py:collect_reviewable_files` |
+| `review_rules.severity_gate` | If any finding posted in the run is at or above this severity, the review is submitted as `REQUEST_CHANGES` regardless of the event the model chose. Reported as `gate_escalated` in the JSON summary. | `post_pr_review` |
 
 Note: `temperature`/`top_p`/`top_k` are intentionally not configurable here.
 Claude Opus 5 (and the wider 4.6+ model family) rejects non-default sampling
@@ -159,7 +170,7 @@ instead.
 If `pull_request: synchronize` fires again (someone pushes a fix), the agent
 doesn't start from scratch or duplicate its earlier findings. It has no local
 storage -- this runs as a stateless CI job -- so all of this state lives in
-GitHub itself, read back at the start of every run (`GitHubMCPToolkit.load_review_state`
+GitHub itself, read back at the start of every run (`GitHubToolkit.load_review_state`
 in `tools/github_tools.py`):
 
 - **Nothing to do:** every submitted review body ends with a hidden marker
@@ -168,12 +179,12 @@ in `tools/github_tools.py`):
   run short-circuits before any LLM call or tool invocation -- see the
   `"skipped": true` shape in the JSON output.
 - **No duplicate inline comments:** before the model runs, the agent fetches
-  every unresolved review-comment thread it authored on this PR
-  (`pull_request_read` method `get_review_comments`, paginated) into a
-  `(file, line)` set. `post_review_comment` checks that set and silently
-  no-ops instead of posting a duplicate -- the model doesn't need to track
-  this itself, and the run's JSON summary reports how many were skipped
-  (`skipped_duplicate_comments`).
+  every unresolved review-comment thread it authored on this PR (paginated
+  GraphQL, see above) into a `(file, line)` set. `post_review_comment` checks
+  that set and silently no-ops instead of posting a duplicate -- the model
+  doesn't need to track this itself, and the run's JSON summary reports how
+  many were skipped (`skipped_duplicate_comments`). The same check also
+  catches the model commenting twice on one line within a single run.
 - **Known limitation:** matching is exact `(file, line)`. The same
   conceptual issue described again with a slightly different line number
   (the model doesn't always land on the identical line across runs) isn't
@@ -183,28 +194,50 @@ in `tools/github_tools.py`):
 - **Self-review:** GitHub rejects `APPROVE`/`REQUEST_CHANGES` from a PR's own
   author -- the agent's GitHub identity is often also the repo owner in a
   personal/test setup. `post_pr_review` detects this up front and downgrades
-  to `COMMENT` with a note in the body explaining why, rather than crashing
-  with a stranded pending review (which then blocks every future run until
-  manually deleted -- GitHub allows only one pending review per user per PR).
+  to `COMMENT`, with a note in the review body explaining why, rather than
+  letting the submit fail and losing the findings with it.
 
-## A note on the GitHub MCP tool names
+## How the review reaches GitHub
 
-The GitHub MCP server's exact tool names have shifted across versions, so
-`tools/github_tools.py` resolves each underlying capability against a list of
-candidate names on the connected server rather than hard-coding one name, and
-raises a clear error naming what it expected vs. what's actually available if
-none match. If you're on a server version with different names, extend the
-`_CANDIDATE_NAMES` dict at the top of that file.
+`post_review_comment` does **not** call the API. It validates the finding
+(skip patterns, duplicates) and buffers it in memory. `post_pr_review` then
+sends the summary, the verdict and every buffered comment as the `comments`
+array of a single `POST /repos/{owner}/{repo}/pulls/{n}/reviews` call.
 
-Inline comments use GitHub's **pending review** model rather than posting each
-comment as a standalone API call: `post_review_comment` lazily starts one
-pending review per PR (on its first call), adds each finding to it, and
-`post_pr_review` submits that pending review with the final body + verdict.
-This is the same batching the official `github-mcp-server` toolset uses --
-it avoids sending one email notification per inline comment. If your server
-doesn't expose `create_pending_pull_request_review` /
-`add_comment_to_pending_review` / `submit_pending_pull_request_review` under
-those names, add the equivalents to `_CANDIDATE_NAMES`.
+One request, one email to the PR author however many findings there are, and
+no way to leave a half-built review stranded on the PR if the run dies partway
+through. The trade-off is that **nothing is visible on GitHub until
+`post_pr_review` runs** — if the agent exhausts its iteration budget first,
+the findings are lost. `verdict: null` and `review_posted: false` in the JSON
+summary are the tell.
+
+Two fallbacks keep a rejected submit from losing the review:
+
+- If GitHub refuses the event (org policy can reject what the self-review
+  check below can't predict), it retries as `COMMENT`.
+- If GitHub rejects the inline anchors — a line the model chose may not be
+  part of the diff, and one bad anchor invalidates the whole review — it
+  retries without them and folds the findings into the review body as a
+  list. `inline_comments_attached: false` records that this happened.
+
+GitHub endpoints used, all with the same token:
+
+| Purpose | Endpoint |
+| --- | --- |
+| Own identity | `GET /user` |
+| PR metadata, and the raw diff | `GET /repos/{o}/{r}/pulls/{n}` |
+| Per-file patches | `GET /repos/{o}/{r}/pulls/{n}/files` |
+| Prior reviews (commit marker) | `GET /repos/{o}/{r}/pulls/{n}/reviews` |
+| CI state | `GET /repos/{o}/{r}/commits/{sha}/check-runs` and `/status` |
+| Submit the review | `POST /repos/{o}/{r}/pulls/{n}/reviews` |
+| Review-thread resolution | `POST /graphql` |
+
+The GraphQL call is there because REST exposes inline review comments but not
+whether their thread has been **resolved**, and that field decides whether a
+prior finding gets re-flagged. If the query fails, the agent falls back to
+REST and treats every prior comment of its own as still open — the
+conservative direction, since the cost is staying quiet about something
+already addressed rather than posting a duplicate.
 
 ## Project structure
 
@@ -212,12 +245,12 @@ those names, add the equivalents to `_CANDIDATE_NAMES`.
 pr-review-agent/
 ├── agent.py                 # CLI entry point + AgentExecutor wiring
 ├── tools/
-│   ├── github_tools.py      # GitHub MCP -> LangChain tool wrappers
+│   ├── github_tools.py      # GitHub API -> LangChain tool wrappers
 │   └── diff_parser.py       # Unified diff parsing + trivial-file filtering
 ├── prompts/
 │   └── review_prompt.py     # System + human prompt templates
 ├── config/
-│   └── agent.yaml           # Model, MCP endpoint, review rules
+│   └── agent.yaml           # Model, GitHub endpoint, review rules
 ├── sandbox/
 │   └── Dockerfile           # Isolated runtime for the agent
 ├── .github/workflows/

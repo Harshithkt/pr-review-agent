@@ -5,13 +5,11 @@ langchain-anthropic==0.3.21
 # / NEBIUS_API_KEY in .env.example) -- both are OpenAI-wire-compatible
 # gateways, not native Anthropic.
 langchain-openai==0.3.35
-langchain-mcp-adapters==0.1.9
-# langchain-mcp-adapters==0.1.9 declares mcp>=1.9.2 with no upper bound; the
-# MCP Python SDK's 2.0.0 release (Oct 2025) is a breaking change (moved
-# streamablehttp_client, among others) that adapters 0.1.9 does not support.
-# Pin explicitly so pip doesn't silently resolve an incompatible mcp.
-mcp==1.9.4
 anthropic==0.75.0
+# GitHub API client. Range rather than a pin: langchain-anthropic and
+# langchain-openai both depend on httpx, and pinning one version here is a
+# reliable way to create an unsatisfiable resolve on their next release.
+httpx>=0.27,<1
 pydantic>=2.11,<3
 PyYAML==6.0.2
 python-dotenv==1.1.1
