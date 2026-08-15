@@ -8,6 +8,10 @@ It talks to the GitHub API directly over HTTPS — there is no MCP server or
 other intermediary to run, authorise or keep in sync. The only external
 services involved are `api.anthropic.com` and `api.github.com`.
 
+> **Just want to use it?** See **[USAGE.md](USAGE.md)** — setting up the bot
+> account, installing it on a repository, reading the output, and
+> troubleshooting. The rest of this README is about how it works internally.
+
 ## How it works
 
 - `agent.py` builds a LangChain `AgentExecutor` (tool-calling agent, Claude
