@@ -213,6 +213,8 @@ class GitHubToolkit:
         self.skipped_filtered_comments: list[dict[str, Any]] = []
         # Set by post_pr_review when severity_gate forced REQUEST_CHANGES.
         self.gate_escalated = False
+        # Set when agent.py submitted the review the model failed to send.
+        self.review_autosubmitted = False
         # False if GitHub rejected the inline anchors and the findings had to
         # be folded into the review body instead.
         self.inline_comments_attached = True
@@ -436,9 +438,44 @@ class GitHubToolkit:
 
     # -- tools ---------------------------------------------------------------
 
+    # -- resilience -----------------------------------------------------------
+
+    @staticmethod
+    def _on_validation_error(error: Exception) -> str:
+        """Malformed tool arguments must not end the run.
+
+        AgentExecutor's handle_parsing_errors only covers the model's *output*
+        parsing; a tool whose arguments fail pydantic validation raises
+        straight through the executor and kills the review. That is
+        catastrophic here because findings are buffered until post_pr_review --
+        one bad call and every finding made so far is discarded. Hand the model
+        the error instead so it can reissue the call correctly."""
+        return (
+            f"Tool call rejected -- invalid arguments: {error}\n"
+            "Reissue the call with every required argument present. "
+            "post_review_comment requires all five of: repo, pr_number, file, "
+            "line, body. 'file' is the path from the diff (for example "
+            "'src/app.js') and must be supplied on every single call, even "
+            "when several comments target the same file."
+        )
+
+    @staticmethod
+    def _on_tool_error(error: Exception) -> str:
+        """One failing API call should not discard the whole review either.
+
+        Reported on stderr as well as to the model, so a transient failure is
+        visible to whoever is reading the CI log rather than silently absorbed."""
+        message = f"{type(error).__name__}: {error}"
+        print(f"WARNING: tool call failed -- {message}", file=sys.stderr)
+        return (
+            f"Tool call failed: {message}\n"
+            "Do not retry more than once. If it keeps failing, continue the "
+            "review and submit what you have with post_pr_review."
+        )
+
     async def build_tools(self) -> list[BaseTool]:
         """The six LangChain tools handed to the agent."""
-        return [
+        tools = [
             self._make_get_pr_diff(),
             self._make_get_pr_metadata(),
             self._make_get_pr_files(),
@@ -446,6 +483,10 @@ class GitHubToolkit:
             self._make_post_pr_review(),
             self._make_check_ci_status(),
         ]
+        for tool in tools:
+            tool.handle_validation_error = self._on_validation_error
+            tool.handle_tool_error = self._on_tool_error
+        return tools
 
     def _make_get_pr_diff(self) -> BaseTool:
         class Args(BaseModel):

@@ -19,11 +19,14 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY agent.py .
+COPY aikart_run.py .
 COPY tools/ tools/
 COPY prompts/ prompts/
 COPY config/ config/
 
-RUN chown -R agent:agent /app
+# aiKart's sandbox exchanges JSON through /aikart; the agent user must
+# be able to write /aikart/output.json there.
+RUN mkdir -p /aikart && chown -R agent:agent /app /aikart
 USER agent
 
 ENTRYPOINT ["python", "agent.py"]

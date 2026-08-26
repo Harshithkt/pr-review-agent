@@ -17,6 +17,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,19 @@ DEFAULT_OPENROUTER_MODEL = "anthropic/claude-opus-5"
 NEBIUS_API_BASE = "https://api.tokenfactory.us-central1.nebius.com/v1/"
 DEFAULT_NEBIUS_MODEL = "MiniMaxAI/MiniMax-M3"
 
+DEFAULT_OPENAI_MODEL = "gpt-5"
+
+# Which environment variable(s) carry each provider's credential, in the order
+# `provider: auto` tries them. OPEN_AI_API_KEY is accepted alongside the
+# canonical OPENAI_API_KEY because it is an easy misspelling to make and a
+# silent fall-through to a different provider is worse than accepting both.
+PROVIDER_KEY_ENV: dict[str, tuple[str, ...]] = {
+    "nebius": ("NEBIUS_API_KEY",),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "openai": ("OPENAI_API_KEY", "OPEN_AI_API_KEY"),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+}
+
 from prompts.review_prompt import build_review_prompt
 from tools.diff_parser import FileDiff, reviewable_files
 from tools.github_tools import GitHubToolkit, github_token_env, parse_severity
@@ -50,42 +64,84 @@ def load_config(config_path: Path) -> dict[str, Any]:
         return yaml.safe_load(f) or {}
 
 
-def build_llm(config: dict[str, Any]) -> BaseChatModel:
-    model_cfg = config.get("model", {})
-    model_name = model_cfg.get("name", "claude-opus-5")
-    effort = model_cfg.get("effort")
+def provider_key(provider: str) -> str | None:
+    """The first non-empty credential for `provider`, or None."""
+    for name in PROVIDER_KEY_ENV.get(provider, ()):
+        value = os.environ.get(name)
+        if value:
+            return value
+    return None
 
-    # Provider precedence when testing: NEBIUS_API_KEY > OPENROUTER_API_KEY >
-    # default direct Anthropic. Both alternates are OpenAI-wire-compatible
-    # gateways, so they go through ChatOpenAI with a custom base_url rather
-    # than ChatAnthropic -- and neither forwards `effort`/`output_config`,
-    # which are Anthropic Messages API extensions.
-    nebius_key = os.environ.get("NEBIUS_API_KEY")
-    if nebius_key:
-        nebius_model = os.environ.get("NEBIUS_MODEL", DEFAULT_NEBIUS_MODEL)
+
+def resolve_provider(config: dict[str, Any]) -> tuple[str, str]:
+    """(provider, credential), honouring `model.provider` in agent.yaml.
+
+    `provider: auto` (or an absent key) picks the first provider that has a
+    credential set, in PROVIDER_KEY_ENV order. Naming a provider explicitly is
+    the unambiguous option: it fails loudly when that provider's key is missing
+    rather than quietly reviewing with whatever else happens to be configured.
+    """
+    configured = str((config.get("model") or {}).get("provider") or "auto").lower()
+
+    if configured != "auto":
+        if configured not in PROVIDER_KEY_ENV:
+            raise RuntimeError(
+                f"Unknown model.provider {configured!r} in agent.yaml. "
+                f"Expected one of: auto, {', '.join(sorted(PROVIDER_KEY_ENV))}."
+            )
+        key = provider_key(configured)
+        if not key:
+            wanted = " or ".join(PROVIDER_KEY_ENV[configured])
+            raise RuntimeError(
+                f"model.provider is {configured!r} but {wanted} is not set."
+            )
+        return configured, key
+
+    for provider in PROVIDER_KEY_ENV:
+        key = provider_key(provider)
+        if key:
+            return provider, key
+
+    raise RuntimeError(
+        "No model credential found. Set one of: "
+        + ", ".join(sorted({n for names in PROVIDER_KEY_ENV.values() for n in names}))
+    )
+
+
+def build_llm(config: dict[str, Any]) -> BaseChatModel:
+    model_cfg = config.get("model") or {}
+    effort = model_cfg.get("effort")
+    # Configurable because hosted sandboxes cap wall-clock time well below the
+    # 600s default -- aiKart's "Try Me Now" allows 280s for the whole run, so a
+    # single LLM call must not be allowed to consume more than that.
+    timeout = model_cfg.get("timeout_seconds") or 600
+
+    provider, api_key = resolve_provider(config)
+    print(f"Using provider: {provider}", file=sys.stderr)
+
+    # Everything except Anthropic speaks the OpenAI wire format, so it goes
+    # through ChatOpenAI -- OpenAI itself on its own endpoint, the two gateways
+    # with a custom base_url. `effort`/`output_config` are Anthropic Messages
+    # API extensions and are not forwarded on any of those paths.
+    if provider == "nebius":
         return ChatOpenAI(
-            model=nebius_model,
+            model=os.environ.get("NEBIUS_MODEL", DEFAULT_NEBIUS_MODEL),
             max_tokens=8192,
-            timeout=600,
+            timeout=timeout,
             max_retries=2,
-            openai_api_key=nebius_key,
+            openai_api_key=api_key,
             openai_api_base=NEBIUS_API_BASE,
         )
 
-    openrouter_key = os.environ.get("OPENROUTER_API_KEY")
-    if openrouter_key:
-        # Testing path: OpenRouter is OpenAI-wire-compatible, not native
-        # Anthropic, so it goes through ChatOpenAI with a custom base_url
-        # rather than ChatAnthropic. `effort`/`output_config` are Anthropic
-        # Messages API extensions with no guaranteed equivalent on
-        # OpenRouter's normalized surface, so they're not forwarded here.
-        openrouter_model = os.environ.get("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL)
+    if provider == "openrouter":
+        # Heads up: OpenRouter's free-tier catalogue changes week to week and
+        # mixes in non-chat models -- verify a slug before relying on it.
         return ChatOpenAI(
-            model=openrouter_model,
+            model=os.environ.get("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL),
             max_tokens=8192,
-            timeout=600,
+            timeout=timeout,
             max_retries=2,
-            openai_api_key=openrouter_key,
+            openai_api_key=api_key,
             openai_api_base=OPENROUTER_API_BASE,
             default_headers={
                 # Optional but recommended by OpenRouter for app attribution
@@ -95,7 +151,24 @@ def build_llm(config: dict[str, Any]) -> BaseChatModel:
             },
         )
 
-    # Default path: call Claude directly via the Anthropic API.
+    if provider == "openai":
+        # model.name in agent.yaml names a Claude model, so it is not reused
+        # here; OPENAI_MODEL is this path's own override.
+        openai_model = os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL)
+        kwargs: dict[str, Any] = {
+            "model": openai_model,
+            "timeout": timeout,
+            "max_retries": 2,
+            "openai_api_key": api_key,
+        }
+        # The gpt-5 / o-series reasoning models reject `max_tokens` outright
+        # (they require max_completion_tokens) and reject non-default
+        # sampling parameters, so the cap is simply left off for them.
+        if not re.match(r"^(gpt-5|o[1-9])", openai_model):
+            kwargs["max_tokens"] = 8192
+        return ChatOpenAI(**kwargs)
+
+    # Anthropic: the documented default.
     # Deliberately no `temperature` here: Claude Opus 5 / Fable 5 / the 4.6+
     # model family reject non-default sampling parameters outright (400).
     # Response depth/cost is tuned via `effort` instead, passed as extra_body.
@@ -103,10 +176,11 @@ def build_llm(config: dict[str, Any]) -> BaseChatModel:
     if effort:
         model_kwargs["extra_body"] = {"output_config": {"effort": effort}}
     return ChatAnthropic(
-        model=model_name,
+        model=model_cfg.get("name", "claude-opus-5"),
         max_tokens=8192,
-        timeout=600,
+        timeout=timeout,
         max_retries=2,
+        anthropic_api_key=api_key,
         model_kwargs=model_kwargs,
     )
 
@@ -183,6 +257,8 @@ def build_json_summary(
         # Findings are only on GitHub once post_pr_review runs -- a null
         # verdict means the loop ended first and nothing was posted at all.
         "review_posted": toolkit.final_review is not None,
+        # True if the tooling submitted the review because the model never did.
+        "review_autosubmitted": toolkit.review_autosubmitted,
         # False if GitHub rejected the line anchors and the findings were
         # folded into the review body instead of attached inline.
         "inline_comments_attached": toolkit.inline_comments_attached,
@@ -212,6 +288,7 @@ def build_skipped_summary(
         "gate_escalated": False,
         "comments": [],
         "review_posted": False,
+        "review_autosubmitted": False,
         "inline_comments_attached": True,
         "review_summary": None,
         "head_sha": head_sha,
@@ -286,6 +363,53 @@ async def run_review(repo: str, pr_number: int, config: dict[str, Any]) -> dict[
         await toolkit.aclose()
 
 
+async def submit_unsent_findings(
+    toolkit: GitHubToolkit,
+    tools: list,
+    repo: str,
+    pr_number: int,
+) -> None:
+    """Submit buffered findings the model never got round to sending.
+
+    Inline comments are buffered in memory and only reach GitHub when
+    post_pr_review runs, so a model that stops early -- a common failure with
+    smaller models -- silently discards every finding it made. That is the
+    worst possible outcome: the work was done and paid for, and thrown away.
+
+    Rather than lose it, submit the review here using the same tool the model
+    would have called, so the severity gate, the self-review downgrade and the
+    rejected-anchor fallbacks all still apply. The verdict is left at COMMENT
+    and allowed to escalate through the gate on its own.
+    """
+    if toolkit.final_review is not None or not toolkit.review_comments:
+        return
+
+    counts: dict[str, int] = {}
+    for comment in toolkit.review_comments:
+        severity = parse_severity(comment["body"])
+        counts[severity] = counts.get(severity, 0) + 1
+    breakdown = ", ".join(f"{n} {sev.lower()}" for sev, n in sorted(counts.items()))
+
+    print(
+        f"WARNING: the model finished without calling post_pr_review; "
+        f"submitting {len(toolkit.review_comments)} buffered finding(s) instead.",
+        file=sys.stderr,
+    )
+
+    body = (
+        f"Automated review: {len(toolkit.review_comments)} finding(s) "
+        f"({breakdown}). See the inline comments for details.\n\n"
+        "_This summary was generated by the review tooling because the model "
+        "ended its run without submitting one. The findings themselves are the "
+        "model's._"
+    )
+    post_pr_review = next(t for t in tools if t.name == "post_pr_review")
+    await post_pr_review.ainvoke(
+        {"repo": repo, "pr_number": pr_number, "body": body, "event": "COMMENT"}
+    )
+    toolkit.review_autosubmitted = True
+
+
 async def _review(
     toolkit: GitHubToolkit, repo: str, pr_number: int, config: dict[str, Any]
 ) -> dict[str, Any]:
@@ -329,6 +453,8 @@ async def _review(
         }
     )
 
+    await submit_unsent_findings(toolkit, tools, repo, pr_number)
+
     return build_json_summary(toolkit, files_reviewed, repo, pr_number, config)
 
 
@@ -350,16 +476,10 @@ def main() -> None:
     args = parse_args()
     config = load_config(args.config)
 
-    if not any(
-        os.environ.get(k)
-        for k in ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "NEBIUS_API_KEY")
-    ):
-        print(
-            "ERROR: set one of ANTHROPIC_API_KEY (default, direct Anthropic API), "
-            "OPENROUTER_API_KEY (testing, via OpenRouter), or NEBIUS_API_KEY "
-            "(testing, via Nebius AI Studio).",
-            file=sys.stderr,
-        )
+    try:
+        provider, _ = resolve_provider(config)
+    except RuntimeError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
 
     # Which env var holds the GitHub token is itself config

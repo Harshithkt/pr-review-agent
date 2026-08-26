@@ -14,20 +14,28 @@
 #     parameters with a 400 error. Response depth/cost is tuned via `effort`
 #     instead ("low" | "medium" | "high" | "xhigh" | "max"; default "high").
 #   - Extended thinking is on by default for claude-opus-5 -- no config needed.
-#   - `name` and `effort` below apply to the default direct-Anthropic path.
-#     Set NEBIUS_API_KEY or OPENROUTER_API_KEY in .env to route through one
-#     of those instead (for testing) -- see agent.py:build_llm(). Each has
-#     its own model slug env var (NEBIUS_MODEL / OPENROUTER_MODEL) that
-#     controls the model on that path, not this file's `model.name`, and
-#     `effort` is not forwarded on either path (Anthropic-native extension,
-#     no equivalent on their OpenAI-compatible surfaces).
-
-name: pr-review-agent
+#   - Four providers are supported: anthropic, openai, openrouter, nebius.
+#     `model.provider` selects one; see the block below. `name` and `effort`
+#     apply to the anthropic path only -- every other provider has its own
+#     model slug env var (OPENAI_MODEL / OPENROUTER_MODEL / NEBIUS_MODEL),
+#     and `effort` is not forwarded to them (it is an Anthropic Messages API
+#     extension with no equivalent on an OpenAI-compatible surface).
 
 model:
-  provider: anthropic
+  # Which LLM provider to use. "auto" picks whichever provider has a
+  # credential set, in the order: nebius > openrouter > openai > anthropic.
+  # Naming one explicitly (anthropic | openai | openrouter | nebius) is the
+  # safer production choice -- it fails loudly when that provider's key is
+  # missing, instead of quietly reviewing with whatever else is configured.
+  provider: auto
+  # Applies to the anthropic path only. The openai path is selected with the
+  # OPENAI_MODEL env var (default gpt-5); the two gateways use OPENROUTER_MODEL
+  # and NEBIUS_MODEL respectively.
   name: claude-opus-5
-  effort: high # low | medium | high | xhigh | max
+  effort: high # low | medium | high | xhigh | max -- anthropic only
+  # Hard cap on a single model call. Lower it where wall-clock time is capped:
+  # aikart_run.py overrides this to 250s to fit aiKart's 280s sandbox limit.
+  timeout_seconds: 600
 
 # Read by GitHubToolkit.__init__. The agent calls the GitHub API directly --
 # there is no MCP server or other intermediary. URL precedence is:
@@ -80,4 +88,5 @@ sandbox:
   # deployment-layer policy.
   allowed_hosts:
     - api.anthropic.com
+    - api.openai.com
     - api.github.com

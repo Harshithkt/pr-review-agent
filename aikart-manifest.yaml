@@ -1,0 +1,91 @@
+# aiKart agent manifest -- "Try Me Now" sandbox.
+# Spec: aiKart Agent Manifest Guide v1.0 (apiVersion aikart.dev/v1).
+# Upload this file at the listing wizard's "Try / Run My Agent" step.
+#
+# The sandbox runs `aikart_run.py`, not `agent.py`. The CLI entrypoint takes
+# --repo/--pr and prints to stdout; aiKart passes a JSON object of the buyer's
+# answers and expects JSON written to /aikart/output.json. aikart_run.py
+# adapts between the two.
+
+apiVersion: aikart.dev/v1
+kind: AgentManifest
+
+metadata:
+  name: pr-review-agent
+  displayName: "PR Review Agent"
+  description: "Reviews a GitHub pull request and posts inline comments with a verdict"
+
+runtime:
+  type: docker
+  # MUST be publicly pullable -- private registries are not supported.
+  # Build and push before submitting:
+  #   docker build -t docker.io/harshithkt/pr-review-agent:1.0.0 -f sandbox/Dockerfile .
+  #   docker push  docker.io/harshithkt/pr-review-agent:1.0.0
+  image: "docker.io/harshithkt/pr-review-agent:1.0.0"
+  # Overrides the image's ENTRYPOINT (["python", "agent.py"]).
+  command: ["python", "aikart_run.py"]
+
+resources:
+  cpu: 1
+  memoryMb: 2048
+  # The cap. A review is several sequential LLM calls plus GitHub round-trips,
+  # so it needs the full budget; aikart_run.py holds itself to 250s and returns
+  # an explanatory message rather than being killed mid-run.
+  timeoutSeconds: 280
+
+inputs:
+  - name: repo
+    label: "Repository (owner/name)"
+    type: text
+    required: true
+
+  - name: pr_number
+    label: "Pull request number"
+    type: number
+    required: true
+
+  # No secrets mechanism exists in the manifest format, and runtime.image must
+  # be public -- so credentials cannot be baked into the image and are
+  # collected from the buyer instead. There is no masked field type in v1.
+  - name: github_token
+    label: "GitHub token (classic PAT, 'repo' scope)"
+    type: text
+    required: true
+
+  - name: anthropic_api_key
+    label: "Anthropic API key"
+    type: text
+    required: true
+
+  - name: model
+    label: "Model"
+    type: select
+    required: false
+    options: ["claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5"]
+    default: "claude-sonnet-5"
+
+  - name: effort
+    label: "Review depth"
+    type: select
+    required: false
+    options: ["low", "medium", "high"]
+    default: "medium"
+
+  - name: severity_gate
+    label: "Request changes at or above"
+    type: select
+    required: false
+    options: ["HIGH", "MEDIUM", "LOW"]
+    default: "HIGH"
+
+output:
+  # aikart_run.py renders the run's JSON summary as markdown: verdict, counts
+  # by severity, and each finding with its file and line.
+  format: markdown
+
+security:
+  networkEgress: allowlist
+  egressAllowlist:
+    - "api.anthropic.com"
+    - "api.openai.com"
+    - "api.github.com"
